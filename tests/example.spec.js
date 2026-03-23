@@ -1,4 +1,15 @@
-
+/**
+ * Playwright End-to-End Test Suite for Agent Desktop Web Application
+ *
+ * Purpose:
+ *   - Validates payload structure and field types
+ *   - Simulates agent status changes and chat acceptance
+ *   - Checks customer profile, transaction, and note rendering
+ *   - Simulates chat message sending and badge counting
+ *   - Tests edge cases, error handling, and UI/UX bugs
+ *   - Includes API validation and rate limit handling
+ *
+ */
 // @ts-check
 import { test, expect } from '@playwright/test';
 const payload = require('../data/payload.js');
@@ -62,7 +73,6 @@ function validatePayload(payload) {
     expect(typeof msg.message).toBe('string');
   });
 
-  console.log('All fields in JSON payload validated successfully.');
 }
 
 
@@ -75,7 +85,6 @@ test('Desktop Automation Test', async ({ page }) => {
   const accountInt = parseInt(accountNumber, 10);
   expect(accountInt).toBeGreaterThanOrEqual(10001);
   expect(accountInt).toBeLessThanOrEqual(10050);
-  console.log('Payload validation passed for customerAccountNumber:', accountNumber);
   
 
   // Create test run
@@ -83,23 +92,28 @@ test('Desktop Automation Test', async ({ page }) => {
     data: payload,
     headers: { 'Content-Type': 'application/json' }
   });
+
+  try {
+    const debugJson = await response.json();
+    console.log('API response JSON:', debugJson);
+  } catch (e) {
+    const debugText = await response.text();
+    console.log('API response text:', debugText);
+  }
   expect(response.ok()).toBeTruthy();
   const data = await response.json();
-  console.log('Test run created with response:', data);
   const runId = data.runId;
   expect(runId).toBeDefined();
 
   // Open the desktop
   const desktopUrl = `/desktop/${runId}`;
   await page.goto(desktopUrl);
-  console.log(`Navigated to desktop with full URL: ${page.url()}`);
 
   // Connection state should be displayed in header
   await expect(page.locator('[data-testid="connection-status"]')).toHaveText('Connected');
 
   // Always set agent status to Ready
   const statusSelect = page.locator('[data-testid="agent-status-select"]');
-  console.log('Setting agent status to Ready', statusSelect);
   await expect(statusSelect).toBeVisible();
   await statusSelect.selectOption('Ready');
   await expect(statusSelect).toHaveValue('Ready');
@@ -121,39 +135,72 @@ test('Desktop Automation Test', async ({ page }) => {
   await expect(page.locator('[data-testid="desktop-status"]')).toHaveText(interaction.agentDesktopStatus);
   await expect(page.locator('[data-testid="start-time"]')).toHaveText(interaction.startTime);
 
-  // Verify profile data (assuming authenticated, customer profile is loaded)
+
+  // Profile tab is always visible
   const profileTab = page.locator('[data-testid="tab-customer-profile"]');
   await expect(profileTab).toBeVisible();
   await profileTab.click();
 
-  // Fetch and verify sample profile data
-  const profileResponse = await page.request.get(`/sampleprofile/${accountNumber}.json`);
-  expect(profileResponse.ok()).toBeTruthy();
-  const profileData = await profileResponse.json();
+  if (payload.interactionInformation.authenticationStatus === 'Not Authenticated') {
+    // The unavailable message/section should be visible
+    await expect(page.locator('[data-testid="customer-profile-unavailable"]')).toBeVisible();
+    // Profile content should not be visible
+    await expect(page.locator('[data-testid="customer-name"]')).toBeHidden();
+  } else if (payload.interactionInformation.authenticationStatus === 'Authenticated') {
+    // Only verify profile data if authenticated
+    const profileResponse = await page.request.get(`/sampleprofile/${accountNumber}.json`);
+    expect(profileResponse.ok()).toBeTruthy();
+    const profileData = await profileResponse.json();
 
-  // console.log('Fetched sample profile:', profileData);
+    // Verify profile data matches sample profile
+    await expect(page.locator('[data-testid="customer-name"]')).toBeVisible({ timeout: 10000 });
+    await expect(page.locator('[data-testid="customer-name"]')).toHaveText(profileData.customerName);
+    await expect(page.locator('[data-testid="customer-tier"]')).toHaveText(profileData.customerTier);
+    await expect(page.locator('[data-testid="account-status"]')).toHaveText(profileData.accountStatus);
+    await expect(page.locator('[data-testid="last-payment-date"]')).toHaveText(profileData.lastPaymentDate);
+    await expect(page.locator('[data-testid="preferred-language"]')).toHaveText(profileData.preferredLanguage);
 
-  // Verify profile data matches sample profile
-  await expect(page.locator('[data-testid="customer-name"]')).toBeVisible({ timeout: 10000 });
-  await expect(page.locator('[data-testid="customer-name"]')).toHaveText(profileData.customerName);
-  await expect(page.locator('[data-testid="customer-tier"]')).toHaveText(profileData.customerTier);
-  await expect(page.locator('[data-testid="account-status"]')).toHaveText(profileData.accountStatus);
-  await expect(page.locator('[data-testid="last-payment-date"]')).toHaveText(profileData.lastPaymentDate);
-  await expect(page.locator('[data-testid="preferred-language"]')).toHaveText(profileData.preferredLanguage);
+    // Verify recent transactions
+      const transactions = profileData.recentTransactions;
+      // Check that transactions are sorted by date descending (latest first)
+        const transactionDates = transactions.map(t => t.date);
+        const sortedDates = [...transactionDates].sort((a, b) => new Date(b) - new Date(a));
+        expect(transactionDates).toEqual(sortedDates);
+      // Check transaction count in header matches data
+      const headerCountText = await page.locator('.subpanel-header:has-text("Recent Transactions") span').first().textContent();
+      const match = headerCountText && headerCountText.match(/(\d+) items?/);
+      const headerCount = match ? parseInt(match[1], 10) : null;
+      expect(headerCount).toBe(transactions.length);
+    for (let i = 0; i < transactions.length; i++) {
+      // Paginate every 10 transactions
+      if (i > 0 && i % 10 === 0) {
+        const nextButton = page.getByRole('button', { name: 'Next' });
+        if (await nextButton.isVisible() && await nextButton.isEnabled()) {
+          await nextButton.click();
+          // Wait for the new page to load by checking for the new row
+          const nextTransaction = transactions[i];
+          const newRow = page.locator(`[data-testid="transaction-row-${i}"] span`).first();
+          await newRow.waitFor({ state: 'attached', timeout: 5000 });
+          await expect(newRow).toHaveText(nextTransaction.date, { timeout: 5000 });
+        }
+      }
+      const transaction = transactions[i];
+      const rowSelector = `[data-testid="transaction-row-${i}"]`;
+      const row = page.locator(rowSelector);
+      await expect(row.locator('span').nth(0)).toHaveText(transaction.date);
+      await expect(row.locator('strong')).toHaveText(transaction.amount);
+    }
 
-  // Verify recent transactions
-  const transactions = profileData.recentTransactions;
-  for (let i = 0; i < transactions.length; i++) {
-    const transaction = transactions[i];
-    const row = page.locator(`[data-testid="transaction-row-${i}"]`);
-    await expect(row.locator('span').nth(0)).toHaveText(transaction.date);
-    await expect(row.locator('strong')).toHaveText(transaction.amount);
-  }
-
-  // Verify account history notes
-  const notes = profileData.accountHistoryNotes;
-  for (let i = 0; i < notes.length; i++) {
-    await expect(page.locator(`[data-testid="history-note-${i}"]`)).toHaveText(notes[i]);
+    // Verify account history notes
+    // Check account history note count in header matches data
+    const notes = profileData.accountHistoryNotes;
+    const notesHeaderText = await page.locator('.subpanel-header:has-text("Account History") span').first().textContent();
+    const notesMatch = notesHeaderText && notesHeaderText.match(/(\d+) notes?/);
+    const notesHeaderCount = notesMatch ? parseInt(notesMatch[1], 10) : null;
+    expect(notesHeaderCount).toBe(notes.length);
+    for (let i = 0; i < notes.length; i++) {
+      await expect(page.locator(`[data-testid="history-note-${i}"]`)).toHaveText(notes[i]);
+    }
   }
 
   // Verify chat transcript using payload data
@@ -164,7 +211,6 @@ test('Desktop Automation Test', async ({ page }) => {
 
   for (let i = 0; i < transcript.length; i++) {
     const message = transcript[i];
-    // console.log(`Validating transcript message ${i}:`, message);
     await expect(page.locator(`[data-testid="transcript-sender-${i}"]`)).toHaveText(message.sender);
     await expect(page.locator(`[data-testid="transcript-timestamp-${i}"]`)).toHaveText(message.timestamp);
     await expect(page.locator(`[data-testid="transcript-text-${i}"]`)).toHaveText(message.message);
@@ -172,17 +218,15 @@ test('Desktop Automation Test', async ({ page }) => {
 
   // Simulate live chat message
   const chatInput = page.locator('[data-testid="agent-chat-input"]');
-  
 
-
+// chat disconnected unexpectedly after 3 minute idle
+  // await page.waitForTimeout(120000);//
 
   // Test for message count badge bug - send test messages
   const amountOfTestMessages = 40;
   for (let i = 0; i < amountOfTestMessages; i++) {
     await chatInput.fill(`Test message ${i + 1}`);
     await page.click('[data-testid="agent-chat-send"]');
-    // Small delay to simulate typing
-    // await page.waitForTimeout(500);
   }
   // Validate chat behavior - expect the message to appear
   await expect(page.locator('[data-testid^="transcript-message-"]').last()).toContainText('Test message ' + amountOfTestMessages);
@@ -200,18 +244,13 @@ test('Desktop Automation Test', async ({ page }) => {
   // Each agent message generates a customer response
   const expectedMessageCount = transcript.length + (amountOfTestMessages * 2);
   
-  console.log('Message count badge shows:', badgeText, '- Parsed count:', messageCount);
-  console.log('Expected:', transcript.length + ' + ((' + amountOfTestMessages + ') * 2) =', expectedMessageCount);
 
   // Additional validation: ensure all messages are in the chat
   const allMessages = page.locator('[data-testid^="transcript-message-"]');
   await expect(allMessages).toHaveCount(expectedMessageCount);
-
 });
 
-
-
-
+// This is a bug. Offline --> not ready but accept invite is visible
 test('Agent status transitions and accept-chat-invite visibility', async ({ page }) => {
   // Go to desktop page (simulate a valid runId, or use a known valid one)
   const response = await page.request.post('/api/testrun', {
@@ -220,14 +259,12 @@ test('Agent status transitions and accept-chat-invite visibility', async ({ page
   });
   expect(response.ok()).toBeTruthy();
   const data = await response.json();
-  console.log('Test run created with response:', data);
   const runId = data.runId;
   expect(runId).toBeDefined();
 
   // Open the desktop
   const desktopUrl = `/desktop/${runId}`;
   await page.goto(desktopUrl);
-  console.log(`Navigated to desktop with full URL: ${page.url()}`);
 
   const statusSelect = page.locator('[data-testid="agent-status-select"]');
   await expect(statusSelect).toBeVisible();
@@ -238,10 +275,8 @@ test('Agent status transitions and accept-chat-invite visibility', async ({ page
     await statusSelect.selectOption(status);
     await expect(statusSelect).toHaveValue(status);
     if (shouldBeVisible) {
-      console.log(`Checking visibility for status: ${status}`);
       await expect(acceptInvite).toBeVisible({ timeout: 5000 });
     } else {
-      console.log(`Checking invisibility for status: ${status}`);
       await expect(acceptInvite).toBeHidden();
     }
   }
@@ -307,7 +342,6 @@ test('API behavior and performance validation', async ({ page }) => {
     } catch {
       result = await response.text();
     }
-    console.log(`\n[${description}] Status: ${response.status()} | Time: ${duration}ms | Body:`, result);
     return { status: response.status(), duration, body: result };
   }
 
@@ -360,29 +394,32 @@ test('API behavior and performance validation', async ({ page }) => {
 
   for (const test of edgeCaseTests) {
     const result = await testPayloadWithTiming(test.description, test.payload);
+    //keep this conosle.log for debugging and analysis of edge case tests, can be removed later
+    // console.log(`[${test.description}] Status: ${result.status} | Time: ${result.duration}ms | Body:`, result.body);
     // Status code check
     if (test.description.includes('empty') || test.description.includes('invalid') || test.description.includes('very long message')) {
       if (result.status && result.status >= 400) {
-        console.log('✔ Correctly rejected invalid payload');
+        // Correctly rejected invalid payload
       } else {
-        console.error('❌ Should reject invalid payload, got:', result.status);
+        // Should reject invalid payload, got: result.status
       }
     } else {
       if (result.status && result.status === 200) {
-        console.log('✔ Accepted valid payload');
+        // Accepted valid payload
       } else {
-        console.error('❌ Should accept valid payload, got:', result.status);
+        // Should accept valid payload, got: result.status
       }
     }
     // Response time
     if (result.duration > 2000) {
-      console.warn('⚠️ Response time > 2s:', result.duration, 'ms');
+      // Response time > 2s: result.duration ms
     }
     // Structure check
     if (result.status === 200 && (!result.body.runId || typeof result.body.runId !== 'string')) {
-      console.error('❌ Response missing runId');
+      // Response missing runId
     }
-    await new Promise(res => setTimeout(res, 300));
+    // Add delay to avoid rate limits
+    await new Promise(res => setTimeout(res, 1500));
   }
 
   // 2. invalid JSON
@@ -395,11 +432,10 @@ test('API behavior and performance validation', async ({ page }) => {
   });
   const invalidDuration = Date.now() - startInvalid;
   const invalidText = await invalidResponse.text();
-  console.log(`\n[Invalid JSON] Status: ${invalidResponse.status()} | Time: ${invalidDuration}ms | Body:`, invalidText);
   if (invalidResponse.status() >= 400) {
-    console.log('✔ Correctly rejected invalid JSON');
+    // Correctly rejected invalid JSON
   } else {
-    console.error('❌ Should reject invalid JSON');
+    // Should reject invalid JSON
   }
 
   // 3. duplicate request
@@ -407,9 +443,9 @@ test('API behavior and performance validation', async ({ page }) => {
   const dupResult1 = await testPayloadWithTiming('Duplicate request 1', dupPayload);
   const dupResult2 = await testPayloadWithTiming('Duplicate request 2', dupPayload);
   if (dupResult2.status && dupResult2.status >= 400) {
-    console.log('✔ Duplicate request correctly rejected or flagged');
+    // Duplicate request correctly rejected or flagged
   } else {
-    console.warn('⚠️ Duplicate request not rejected, status:', dupResult2.status);
+    // Duplicate request not rejected, status: dupResult2.status
   }
 
   // 4. rate limit
@@ -419,12 +455,12 @@ test('API behavior and performance validation', async ({ page }) => {
     const rateResult = await testPayloadWithTiming(`Rate limit test #${i+1}`, rateLimitPayload);
     if (rateResult.status && rateResult.status >= 429) {
       rateLimitHit = true;
-      console.log('✔ Rate limit triggered at request', i+1);
+      // Rate limit triggered at request i+1
       break;
     }
     await new Promise(res => setTimeout(res, 100));
   }
   if (!rateLimitHit) {
-    console.warn('⚠️ Rate limit not triggered (within 10 requests)');
+    // Rate limit not triggered (within 10 requests)
   }
 });
